@@ -1,4 +1,4 @@
-// LiteView - tiny photo/video viewer. Engine: libmpv (loaded at runtime). UI/input/overlay/settings: this file.
+// LiteView - tiny video player. Engine: libmpv (loaded at runtime). UI/input/overlay/settings: this file.
 //
 // Performance rules used throughout:
 //  * Never ask mpv for a value on a hot path (it blocks while the core is decoding). The app keeps its own copy of the
@@ -28,9 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
-#include <wincodec.h>
 #include <mpv/client.h>
-#include <mpv/stream_cb.h>
 
 // ======================= libmpv (dynamic) =======================
 #define F(ret, name, args) typedef ret (*name##_t) args; static name##_t p_##name;
@@ -46,7 +44,6 @@ F(mpv_event*, mpv_wait_event, (mpv_handle*, double))
 F(void, mpv_set_wakeup_callback, (mpv_handle*, void (*)(void*), void*))
 F(void, mpv_terminate_destroy, (mpv_handle*))
 F(void, mpv_free, (void*))
-F(int, mpv_stream_cb_add_ro, (mpv_handle*, const char*, void*, mpv_stream_cb_open_ro_fn))
 
 static mpv_handle* h;
 static HINSTANCE g_inst;
@@ -56,15 +53,17 @@ static std::vector<std::wstring> files;
 static CRITICAL_SECTION g_fl;        // guards `files` (preload thread reads it)
 static volatile LONG g_flGen;
 static int idx;
-static bool g_isVid, g_ov, g_fixed;
+static bool g_isVid = true, g_ov, g_fixed;   // always a video now
 static int g_shown = -1;
 static DWORD g_ui;
-static std::string KMS[2][256];      // [0] photo / [1] video : vk -> action
+static std::string KMS[2][256];      // [1] = video shortcuts (index 0 unused)
 
 // ---- user options (edited in the Settings window, stored in %APPDATA%\LiteView\keys.ini) ----
 static int o_autonext = 1, o_remvol = 1, o_vol = 100, o_startfs = 0, o_ontop = 0, o_uisec = 2, o_preload = 1;
 static int o_inv = 0, o_invv = 0, o_swipe = 300, o_hq = 1, o_smooth = 0, o_deband = 0, o_hwdec = 1;
 static int o_ultra = 0, o_icc = 0, o_next = 0, o_stereo = 1, o_resume = 1, o_subpct = 100, o_predec = 1, o_subpos = 100;
+static int o_ui = 125, o_ts = 120;                         // interface size % / interface text size %
+static int o_subfont = 0, o_subcol = 0, o_subout = 2, o_subshadow = 1, o_subbold = 0, o_subbox = 0, o_subforce = 0;   // subtitle style
 static wchar_t o_slang[16], o_alang[16];
 
 static volatile LONG g_preIdx = -1;
@@ -84,7 +83,7 @@ static volatile LPARAM g_mmLp;
 static volatile WPARAM g_mmWp;
 static char g_osdBuf[96];
 static DWORD g_lastLoad;
-static int g_pending = -1, g_mode = -1;     // g_mode: 0 photo, 1 video
+static int g_pending = -1, g_mode = -1;     // g_mode: 1 = video
 static bool g_timerOn;
 
 // ======================= helpers =======================
@@ -145,39 +144,28 @@ static void closePanel();
 static void toggleFullscreen();
 static void clearOverlays();
 
-// ======================= file types =======================
+// ======================= file types (video + audio) =======================
 static bool extIn(std::wstring e, const wchar_t* const* L_, int n) {
     for (auto& c : e) c = towlower(c);
     for (int i = 0; i < n; i++) if (e == L_[i]) return true;
     return false;
 }
 #define CNT(a) ((int)(sizeof(a) / sizeof(*(a))))
-// Photos handled by mpv/FFmpeg
-static const wchar_t* const EXT_IMG[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".jif", L".png", L".apng", L".gif", L".webp", L".bmp", L".dib",
-    L".tif", L".tiff", L".avif", L".jxl", L".ico", L".cur", L".tga", L".pcx", L".pbm", L".pgm", L".ppm", L".pnm", L".pam", L".pfm",
-    L".xbm", L".xpm", L".sgi", L".ras", L".xwd", L".exr", L".hdr", L".dds", L".psd", L".jp2", L".j2k", L".jpf", L".jpx", L".qoi",
-    L".dpx", L".fits"};
-// Photos decoded through Windows' own codecs (WIC): HEIC/HEIF, JPEG XR, camera RAW (needs the matching Windows codec extension)
-static const wchar_t* const EXT_WIC[] = {L".heic", L".heif", L".hif", L".jxr", L".wdp", L".hdp", L".dng", L".cr2", L".cr3", L".crw", L".nef",
-    L".nrw", L".arw", L".srf", L".sr2", L".raf", L".orf", L".rw2", L".rwl", L".pef", L".srw", L".x3f", L".3fr", L".erf", L".kdc", L".dcr",
-    L".mrw", L".mef", L".mos", L".iiq"};
 static const wchar_t* const EXT_VID[] = {L".mp4", L".m4v", L".mp4v", L".mkv", L".mk3d", L".webm", L".avi", L".mov", L".qt", L".wmv", L".asf",
     L".flv", L".f4v", L".mts", L".m2ts", L".m2t", L".tp", L".trp", L".mpg", L".mpeg", L".mpe", L".m2v", L".vob", L".ogv", L".ogm",
     L".3gp", L".3g2", L".3gpp", L".divx", L".xvid", L".rm", L".rmvb", L".hevc", L".h265", L".265", L".h264", L".264", L".avc", L".mxf",
     L".dv", L".wtv", L".dvr-ms", L".nsv", L".y4m", L".ivf", L".mjpeg", L".mjpg", L".vc1", L".amv", L".swf", L".evo", L".bik", L".smk"};
 static const wchar_t* const EXT_AUD[] = {L".mp3", L".flac", L".wav", L".ogg", L".oga", L".opus", L".m4a", L".aac", L".wma", L".ape", L".wv",
     L".aiff", L".aif", L".alac", L".mka", L".ac3", L".dts", L".mp2", L".mpc", L".tta", L".caf"};
-static bool isWicPrimary(const std::wstring& e) { return extIn(e, EXT_WIC, CNT(EXT_WIC)); }
-static bool isImg(const std::wstring& e) { return extIn(e, EXT_IMG, CNT(EXT_IMG)) || isWicPrimary(e); }
 static bool isVidExt(const std::wstring& e) { return extIn(e, EXT_VID, CNT(EXT_VID)) || extIn(e, EXT_AUD, CNT(EXT_AUD)); }
 static const std::wstring& mediaFilter() {            // file-open dialog filter built from the same tables
     static std::wstring f;
     if (f.empty()) {
         std::wstring all;
         auto add = [&](const wchar_t* const* L_, int n) { for (int i = 0; i < n; i++) { all += L"*"; all += L_[i]; all += L";"; } };
-        add(EXT_IMG, CNT(EXT_IMG)); add(EXT_WIC, CNT(EXT_WIC)); add(EXT_VID, CNT(EXT_VID)); add(EXT_AUD, CNT(EXT_AUD));
+        add(EXT_VID, CNT(EXT_VID)); add(EXT_AUD, CNT(EXT_AUD));
         if (!all.empty()) all.pop_back();
-        f = L"Photos, videos and audio"; f.push_back(0); f += all; f.push_back(0);
+        f = L"Videos and audio"; f.push_back(0); f += all; f.push_back(0);
         f += L"All files"; f.push_back(0); f += L"*.*"; f.push_back(0);
     }
     return f;
@@ -195,7 +183,7 @@ static void scanInto(const std::wstring& file, std::vector<std::wstring>& v, int
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             std::wstring e = PathFindExtensionW(fd.cFileName);
-            if (isImg(e) || isVidExt(e)) v.push_back(std::wstring(dir) + L"\\" + fd.cFileName);
+            if (isVidExt(e)) v.push_back(std::wstring(dir) + L"\\" + fd.cFileName);
         } while (FindNextFileW(f, &fd));
         FindClose(f);
     }
@@ -242,6 +230,20 @@ static void applyMode(bool vid) {
         setp("deband", "no");
     }
 }
+static const wchar_t* const SUBFONTS[] = {L"Segoe UI", L"Arial", L"Verdana", L"Tahoma", L"Calibri", L"Trebuchet MS", L"Georgia", L"Times New Roman", L"Consolas"};
+static const wchar_t* const SUBCOLS[] = {L"White", L"Yellow", L"Cyan", L"Green", L"Orange", L"Light gray"};
+static const char* const SUBCOL_HEX[] = {"#FFFFFF", "#FFFF00", "#00FFFF", "#00FF00", "#FFA500", "#D0D0D0"};
+static void subStyleApply(bool init) {                // init = before mpv starts (options), otherwise live properties
+    std::string font = U8(SUBFONTS[std::clamp(o_subfont, 0, CNT(SUBFONTS) - 1)]);
+    const char* col = SUBCOL_HEX[std::clamp(o_subcol, 0, CNT(SUBCOL_HEX) - 1)];
+    char ol[16]; snprintf(ol, 16, "%d", std::clamp(o_subout, 0, 10));
+    struct KV { const char* k; std::string v; } kv[] = {
+        {"sub-font", font}, {"sub-color", col}, {"sub-border-size", ol}, {"sub-bold", o_subbold ? "yes" : "no"},
+        {"sub-shadow-offset", o_subshadow ? "1.5" : "0"}, {"sub-border-style", o_subbox ? "opaque-box" : "outline-and-shadow"},
+        {"sub-back-color", "#B0000000"}, {"sub-ass-override", o_subforce ? "force" : "scale"}, {"sub-font-size", "40"}};
+    for (auto& e : kv) { if (init) p_mpv_set_option_string(h, e.k, e.v.c_str()); else setp(e.k, e.v.c_str()); }
+    if (!init) { s_subscale = std::clamp(o_subpct, 30, 300) / 100.0; setd("sub-scale", s_subscale); }
+}
 static void applyRuntime() {
     applyQuality();
     g_mode = -1; applyMode(g_isVid); g_mode = g_isVid ? 1 : 0;
@@ -249,6 +251,7 @@ static void applyRuntime() {
     setp("icc-profile-auto", o_icc ? "yes" : "no");
     setp("audio-channels", o_stereo ? "stereo" : "auto-safe");
     setp("ontop", o_ontop ? "yes" : "no");
+    subStyleApply(false);
 }
 
 // ======================= view / audio state =======================
@@ -268,180 +271,8 @@ static void setSubPos(double v) { s_subpos = std::clamp(floor(v + 0.5), 30.0, 10
 static void setSubDelay(double v) { s_subdelay = floor(v * 10 + 0.5) / 10; setd("sub-delay", s_subdelay); }
 static void setAudDelay(double v) { s_audiodelay = floor(v * 10 + 0.5) / 10; setd("audio-delay", s_audiodelay); }
 
-// ======================= Windows codec route (HEIC, RAW, JPEG XR, fallback) =======================
-// Decoded on a low-priority worker thread to a 24-bit BMP held in memory, then served to mpv via a custom "lvmem://" stream.
-struct Blob { std::vector<unsigned char> d; };
-static CRITICAL_SECTION g_bl, g_cc;
-static std::vector<std::pair<int, std::shared_ptr<Blob>>> g_blobList;
-static int g_blobSeq;
-static int addBlob(std::shared_ptr<Blob> b) {
-    EnterCriticalSection(&g_bl);
-    int id = ++g_blobSeq;
-    g_blobList.clear();                               // only the newest picture is kept here
-    g_blobList.push_back({id, b});
-    LeaveCriticalSection(&g_bl);
-    return id;
-}
-struct Cur { std::shared_ptr<Blob> b; int64_t pos; };
-static int64_t sc_read(void* c, char* buf, uint64_t n) {
-    Cur* k = (Cur*)c;
-    int64_t left = (int64_t)k->b->d.size() - k->pos;
-    if (left <= 0) return 0;
-    int64_t m = std::min<int64_t>(left, (int64_t)n);
-    memcpy(buf, k->b->d.data() + k->pos, (size_t)m);
-    k->pos += m;
-    return m;
-}
-static int64_t sc_seek(void* c, int64_t off) {
-    Cur* k = (Cur*)c;
-    if (off < 0 || off > (int64_t)k->b->d.size()) return MPV_ERROR_GENERIC;
-    k->pos = off;
-    return off;
-}
-static int64_t sc_size(void* c) { return (int64_t)((Cur*)c)->b->d.size(); }
-static void sc_close(void* c) { delete (Cur*)c; }
-static int sc_open(void*, char* uri, mpv_stream_cb_info* info) {
-    const char* q = strstr(uri, "://");
-    int id = q ? atoi(q + 3) : 0;
-    std::shared_ptr<Blob> b;
-    EnterCriticalSection(&g_bl);
-    for (auto& e : g_blobList) if (e.first == id) b = e.second;
-    LeaveCriticalSection(&g_bl);
-    if (!b) return MPV_ERROR_LOADING_FAILED;
-    info->cookie = new Cur{b, 0};
-    info->read_fn = sc_read; info->seek_fn = sc_seek; info->size_fn = sc_size; info->close_fn = sc_close; info->cancel_fn = 0;
-    return 0;
-}
-struct WicJob { std::wstring path; int token, idx; bool fb; };
-struct WicRes { std::shared_ptr<Blob> blob; int token, idx; bool fb; bool preview; };
-
-// any WIC bitmap source -> bottom-up 24-bit BMP in memory
-static std::shared_ptr<Blob> makeBmp(IWICImagingFactory* fac, IWICBitmapSource* src, unsigned long long maxPix) {
-    IWICFormatConverter* cv = 0; IWICBitmapFlipRotator* fl = 0;
-    std::shared_ptr<Blob> out;
-    UINT w = 0, h = 0;
-    src->GetSize(&w, &h);
-    do {
-        if (!w || !h || (unsigned long long)w * h > maxPix) break;
-        if (FAILED(fac->CreateFormatConverter(&cv))) break;
-        if (FAILED(cv->Initialize(src, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, 0, 0, WICBitmapPaletteTypeCustom))) break;
-        if (FAILED(fac->CreateBitmapFlipRotator(&fl))) break;                      // BMP rows are stored bottom-up
-        if (FAILED(fl->Initialize(cv, WICBitmapTransformFlipVertical))) break;
-        UINT stride = (w * 3 + 3) & ~3u;
-        size_t pix = (size_t)stride * h;
-        out = std::make_shared<Blob>();
-        out->d.resize(54 + pix);
-        unsigned char* b = out->d.data();
-        memset(b, 0, 54);
-        auto u32 = [&](int o, uint32_t v) { memcpy(b + o, &v, 4); };
-        b[0] = 'B'; b[1] = 'M';
-        u32(2, (uint32_t)(54 + pix)); u32(10, 54); u32(14, 40); u32(18, w); u32(22, h);
-        b[26] = 1; b[28] = 24; u32(34, (uint32_t)pix);
-        if (FAILED(fl->CopyPixels(0, stride, (UINT)pix, b + 54))) out.reset();
-    } while (0);
-    if (fl) fl->Release();
-    if (cv) cv->Release();
-    return out;
-}
-// job != 0: also post the embedded thumbnail first, so something appears almost at once while the full image decodes
-static std::shared_ptr<Blob> wicDecode(const std::wstring& path, unsigned long long maxPix, const WicJob* job) {
-    IWICImagingFactory* fac = 0; IWICBitmapDecoder* dec = 0; IWICBitmapFrameDecode* fr = 0;
-    std::shared_ptr<Blob> out;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, 0, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory, (void**)&fac))) return out;
-    do {
-        if (FAILED(fac->CreateDecoderFromFilename(path.c_str(), 0, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) break;
-        if (job) {
-            IWICBitmapSource* th = 0;
-            if (SUCCEEDED(dec->GetThumbnail(&th)) && th) {
-                std::shared_ptr<Blob> pb = makeBmp(fac, th, 4000000ULL);
-                th->Release();
-                if (pb) PostMessageW(g_mw, WM_USER + 4, 0, (LPARAM) new WicRes{pb, job->token, job->idx, job->fb, true});
-            }
-        }
-        if (FAILED(dec->GetFrame(0, &fr))) break;
-        out = makeBmp(fac, fr, maxPix);
-    } while (0);
-    if (fr) fr->Release();
-    if (dec) dec->Release();
-    fac->Release();
-    return out;
-}
-static volatile LONG g_wicToken;
-static int g_wicTried = -1;
-static DWORD WINAPI wicThread(LPVOID p) {
-    WicJob* j = (WicJob*)p;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);   // the user is waiting for this one: full priority
-    CoInitializeEx(0, COINIT_MULTITHREADED);
-    std::shared_ptr<Blob> b = wicDecode(j->path, 100000000ULL, j);
-    CoUninitialize();
-    PostMessageW(g_mw, WM_USER + 2, 0, (LPARAM) new WicRes{b, j->token, j->idx, j->fb, false});
-    delete j;
-    return 0;
-}
-static void startWic(int i, bool fallback) {
-    g_wicTried = i;
-    g_isVid = false;
-    WicJob* j = new WicJob{files[i], (int)InterlockedIncrement(&g_wicToken), i, fallback};
-    HANDLE t = CreateThread(0, 0, wicThread, j, 0, 0);
-    if (t) CloseHandle(t); else delete j;
-}
 static void showCantOpen() {
-    cmd("show-text", "Can't open this file (missing codec?)\nHEIC / RAW: install the free HEIF, HEVC and RAW image extensions from the Microsoft Store", "6000");
-}
-
-// ---- background pre-decode of the next / previous HEIC & RAW photo (they are the slow ones) ----
-struct CEnt { std::wstring path; std::shared_ptr<Blob> blob; };
-static std::vector<CEnt> g_cache;
-static std::vector<std::wstring> g_want;
-static HANDLE g_ccEv;
-static bool cacheGet(const std::wstring& p, std::shared_ptr<Blob>& out) {
-    bool ok = false;
-    EnterCriticalSection(&g_cc);
-    for (auto& e : g_cache) if (e.path == p && e.blob) { out = e.blob; ok = true; }
-    LeaveCriticalSection(&g_cc);
-    return ok;
-}
-static void cachePlan(const std::vector<std::wstring>& want) {
-    EnterCriticalSection(&g_cc);
-    g_want = want;
-    for (size_t i = g_cache.size(); i-- > 0;)             // forget (and free) pictures that are no longer neighbours
-        if (std::find(want.begin(), want.end(), g_cache[i].path) == want.end()) g_cache.erase(g_cache.begin() + i);
-    LeaveCriticalSection(&g_cc);
-    SetEvent(g_ccEv);
-}
-static DWORD WINAPI ccWorker(LPVOID) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    CoInitializeEx(0, COINIT_MULTITHREADED);
-    for (;;) {
-        WaitForSingleObject(g_ccEv, INFINITE);
-        for (;;) {
-            std::wstring p;
-            EnterCriticalSection(&g_cc);
-            for (auto& w : g_want) {
-                bool have = false;
-                for (auto& e : g_cache) if (e.path == w) have = true;
-                if (!have) { p = w; break; }
-            }
-            LeaveCriticalSection(&g_cc);
-            if (p.empty()) break;
-            std::shared_ptr<Blob> b = wicDecode(p, 24000000ULL, 0);          // photos above 24 MP are not cached
-            EnterCriticalSection(&g_cc);
-            if (std::find(g_want.begin(), g_want.end(), p) != g_want.end()) g_cache.push_back({p, b});   // b may be null = "failed, don't retry"
-            LeaveCriticalSection(&g_cc);
-        }
-    }
-    return 0;
-}
-static void planCache() {
-    std::vector<std::wstring> want;
-    int n = (int)files.size();
-    if (o_predec && !g_isVid && n > 1)
-        for (int d = 1; d >= -1; d -= 2) {
-            int i = ((idx + d) % n + n) % n;
-            if (i == idx || !isWicPrimary(std::wstring(PathFindExtensionW(files[i].c_str())))) continue;
-            if (std::find(want.begin(), want.end(), files[i]) == want.end()) want.push_back(files[i]);
-        }
-    if (g_ccEv) cachePlan(want);
+    cmd("show-text", "Can't play this file (missing codec or damaged file?)", "5000");
 }
 
 // ======================= resume position (per video) =======================
@@ -485,45 +316,23 @@ static void doLoad() {
     if (i < 0 || i >= (int)files.size()) return;
     g_lastLoad = GetTickCount();
     g_loading = true;
-    InterlockedIncrement(&g_wicToken);              // drop any decode still running for a previous file
-    bool wasVid = g_isVid;
     saveResume();                                    // remember where the previous video stopped
     g_curVid.clear(); c_pos = 0; c_dur = 0; g_toastUntil = 0;
     closePanel();
     std::wstring p = files[i];
-    std::wstring e = PathFindExtensionW(p.c_str());
-    for (auto& c : e) c = towlower(c);
-    bool vid = !isImg(e);
-    g_isVid = vid;
-    if (g_mode != (vid ? 1 : 0)) { g_mode = vid ? 1 : 0; applyMode(vid); }
+    g_isVid = true;
+    if (g_mode != 1) { g_mode = 1; applyMode(true); }
     if (s_zoom != 0 || s_px != 0 || s_py != 0) { s_zoom = s_px = s_py = 0; sendView(); }
     if (s_rot) { s_rot = 0; setd("video-rotate", 0); }
-    bool lp = (e == L".gif" || e == L".webp" || e == L".apng");
-    if (lp != s_loop) { s_loop = lp; setp("loop-file", lp ? "inf" : "no"); }
-    if (isWicPrimary(e)) {                           // HEIC / RAW / JXR: Windows codecs
-        std::shared_ptr<Blob> cb;
-        if (cacheGet(p, cb)) {                       // already decoded in the background: show it at once
-            g_wicTried = i;
-            int id = addBlob(cb);
-            char u[48]; snprintf(u, 48, "lvmem://%d.bmp", id);
-            cmd("loadfile", u, "replace");
-            setp("pause", "no");
-            return;
-        }
-        if (wasVid) setp("pause", "yes");            // stop the old video eating the CPU while the photo decodes
-        startWic(i, false);                          // thumbnail first, full picture when ready
-        return;
-    }
+    if (s_loop) { s_loop = false; setp("loop-file", "no"); }
     std::string u = U8(p);
     char st[48] = "";
     double rp = 0, rd = 0;
-    if (vid) {
-        g_curVid = p;
-        if (o_resume && resGet(p, rp, rd) && rp >= 8 && rp < rd - 8) {   // continue where it stopped; a popup lets you start over
-            snprintf(st, sizeof st, "start=%.2f", rp);
-            g_toastUntil = GetTickCount() + 7000;
-            g_toastPos = rp;
-        }
+    g_curVid = p;
+    if (o_resume && resGet(p, rp, rd) && rp >= 8 && rp < rd - 8) {   // continue where it stopped; a popup lets you start over
+        snprintf(st, sizeof st, "start=%.2f", rp);
+        g_toastUntil = GetTickCount() + 7000;
+        g_toastPos = rp;
     }
     if (st[0]) cmd("loadfile", u.c_str(), "replace", "-1", st);
     else cmd("loadfile", u.c_str(), "replace");
@@ -561,7 +370,7 @@ static DWORD WINAPI preloadThread(LPVOID) {
     for (;;) {
         WaitForSingleObject(g_preEv, INFINITE);
     again:
-        LONG b0 = g_preIdx; Sleep(450); if (b0 != g_preIdx) goto again;     // let the photo/video show first
+        LONG b0 = g_preIdx; Sleep(450); if (b0 != g_preIdx) goto again;     // let the video start first
         int base = (int)g_preIdx, ids[4], cnt = 0;
         std::wstring paths[4];
         EnterCriticalSection(&g_fl);
@@ -580,7 +389,7 @@ static DWORD WINAPI preloadThread(LPVOID) {
             if (f == INVALID_HANDLE_VALUE) continue;
             LARGE_INTEGER sz = {};
             GetFileSizeEx(f, &sz);
-            bool vid = !isImg(std::wstring(PathFindExtensionW(paths[c].c_str())));
+            bool vid = true;
             long long head = vid ? (4LL << 20) : (16LL << 20), done = 0;
             DWORD got = 0;
             bool abort = false;
@@ -610,7 +419,7 @@ static const Act ACTS[] = {
     {"last", L"Last file", 3}, {"fullscreen", L"Fullscreen", 3}, {"info", L"File info", 3}, {"delete", L"Delete file (Recycle Bin)", 3},
     {"settings", L"Settings", 3}, {"menu", L"Context menu", 3}, {"brightup", L"Brightness up", 3}, {"brightdown", L"Brightness down", 3},
     {"rotate", L"Rotate", 3}, {"zoomin", L"Zoom in", 3}, {"zoomout", L"Zoom out", 3}, {"zoomreset", L"Reset zoom", 3},
-    {"quality", L"Cycle quality (Fast / High / Ultra)", 1},
+    {"quality", L"Cycle quality (Fast / High / Ultra)", 2},
     {"pause", L"Play / pause", 2}, {"volup", L"Volume up", 2}, {"voldown", L"Volume down", 2}, {"mute", L"Mute", 2},
     {"seekfwd", L"Seek forward 5 s", 2}, {"seekback", L"Seek back 5 s", 2}, {"seekfwd10", L"Seek forward 10 s", 2},
     {"seekback10", L"Seek back 10 s", 2}, {"framenext", L"Next frame", 2}, {"frameback", L"Previous frame", 2},
@@ -647,17 +456,12 @@ static std::wstring nameOf(int vk) {
 }
 
 struct DefKey { const wchar_t* k; const char* a; };
-static const DefKey DEFK_P[] = {                       // photo viewer
-    {L"Esc", "close"}, {L"Right", "next"}, {L"Left", "prev"}, {L"PgDn", "next"}, {L"PgUp", "prev"}, {L"Home", "first"}, {L"End", "last"},
-    {L"F", "fullscreen"}, {L"Enter", "fullscreen"}, {L"Plus", "zoomin"}, {L"Minus", "zoomout"}, {L"0", "zoomreset"}, {L"R", "rotate"},
-    {L"B", "brightup"}, {L"V", "brightdown"}, {L"I", "info"}, {L"Delete", "delete"}, {L"Q", "quality"}, {L"S", "settings"},
-    {L"F1", "settings"}, {L"Tab", "menu"}};
 static const DefKey DEFK_V[] = {                       // video player: arrows seek / change volume
     {L"Esc", "close"}, {L"Right", "seekfwd"}, {L"Left", "seekback"}, {L"Up", "volup"}, {L"Down", "voldown"}, {L"PgDn", "next"},
     {L"PgUp", "prev"}, {L"Home", "first"}, {L"End", "last"}, {L"Space", "pause"}, {L"K", "pause"}, {L"M", "mute"}, {L"F", "fullscreen"},
     {L"Enter", "fullscreen"}, {L"J", "seekback10"}, {L"L", "seekfwd10"}, {L"Period", "framenext"}, {L"Comma", "frameback"},
     {L"RBracket", "speedup"}, {L"LBracket", "speeddown"}, {L"Backspace", "speedreset"}, {L"C", "subcycle"}, {L"A", "audiocycle"},
-    {L"Z", "subdelayminus"}, {L"X", "subdelayplus"}, {L"W", "subposup"}, {L"E", "subposdown"}, {L"O", "loop"}, {L"P", "screenshot"}, {L"R", "rotate"}, {L"B", "brightup"},
+    {L"Q", "quality"}, {L"Z", "subdelayminus"}, {L"X", "subdelayplus"}, {L"W", "subposup"}, {L"E", "subposdown"}, {L"O", "loop"}, {L"P", "screenshot"}, {L"R", "rotate"}, {L"B", "brightup"},
     {L"V", "brightdown"}, {L"Plus", "zoomin"}, {L"Minus", "zoomout"}, {L"0", "zoomreset"}, {L"I", "info"}, {L"Delete", "delete"},
     {L"S", "settings"}, {L"F1", "settings"}, {L"Tab", "menu"}};
 
@@ -672,8 +476,8 @@ static void cfgPath() {
 }
 static void applyDefaultKeys(int m) {
     for (auto& s : KMS[m]) s.clear();
-    const DefKey* t = m ? DEFK_V : DEFK_P;
-    int n = m ? CNT(DEFK_V) : CNT(DEFK_P);
+    const DefKey* t = DEFK_V;
+    int n = CNT(DEFK_V);
     for (int i = 0; i < n; i++) { int vk = vkOf(t[i].k); if (vk) KMS[m][vk] = t[i].a; }
 }
 static int gi(const wchar_t* k, int d) { return GetPrivateProfileIntW(L"options", k, d, g_ini); }
@@ -689,11 +493,14 @@ static void loadSettings() {
     o_ultra = gi(L"ultra_quality", 0); o_icc = gi(L"icc_profile", 0); o_next = gi(L"gpu_next", 0);
     o_hwdec = gi(L"hardware_decoding", 1); o_stereo = gi(L"stereo_downmix", 1); o_resume = gi(L"remember_position", 1);
     o_subpct = std::clamp(gi(L"subtitle_size_percent", 100), 30, 300);
+    o_ui = std::clamp(gi(L"ui_size_percent", 125), 60, 250); o_ts = std::clamp(gi(L"text_size_percent", 120), 60, 250);
+    o_subfont = gi(L"sub_font", 0); o_subcol = gi(L"sub_color", 0); o_subout = gi(L"sub_outline", 2); o_subshadow = gi(L"sub_shadow", 1);
+    o_subbold = gi(L"sub_bold", 0); o_subbox = gi(L"sub_box", 0); o_subforce = gi(L"sub_force_style", 0);
     o_predec = gi(L"predecode", 1); o_subpos = std::clamp(gi(L"subtitle_position", 100), 30, 100);
     gs(L"subtitle_language", o_slang); gs(L"audio_language", o_alang);
     static const wchar_t* sec[2] = {L"keys_photo", L"keys_video"};
     static wchar_t buf[8192];
-    for (int m = 0; m < 2; m++) {
+    for (int m = 1; m < 2; m++) {
         for (auto& s : KMS[m]) s.clear();
         DWORD n = GetPrivateProfileSectionW(sec[m], buf, 8192, g_ini);
         if (n == 0) { applyDefaultKeys(m); continue; }
@@ -715,11 +522,13 @@ static void saveSettings() {
     wi(L"reverse_scroll", o_invv); wi(L"swipe_distance", o_swipe); wi(L"high_quality", o_hq); wi(L"smooth_motion", o_smooth);
     wi(L"deband_video", o_deband); wi(L"ultra_quality", o_ultra); wi(L"icc_profile", o_icc); wi(L"gpu_next", o_next);
     wi(L"hardware_decoding", o_hwdec); wi(L"stereo_downmix", o_stereo); wi(L"remember_position", o_resume);
-    wi(L"subtitle_size_percent", o_subpct); wi(L"predecode", o_predec); wi(L"subtitle_position", o_subpos);
+    wi(L"subtitle_size_percent", o_subpct); wi(L"predecode", o_predec); wi(L"ui_size_percent", o_ui); wi(L"text_size_percent", o_ts);
+    wi(L"sub_font", o_subfont); wi(L"sub_color", o_subcol); wi(L"sub_outline", o_subout); wi(L"sub_shadow", o_subshadow);
+    wi(L"sub_bold", o_subbold); wi(L"sub_box", o_subbox); wi(L"sub_force_style", o_subforce); wi(L"subtitle_position", o_subpos);
     WritePrivateProfileStringW(L"options", L"subtitle_language", o_slang, g_ini);
     WritePrivateProfileStringW(L"options", L"audio_language", o_alang, g_ini);
     static const wchar_t* sec[2] = {L"keys_photo", L"keys_video"};
-    for (int m = 0; m < 2; m++) {
+    for (int m = 1; m < 2; m++) {
         WritePrivateProfileStringW(sec[m], 0, 0, g_ini);
         for (int vk = 1; vk < 256; vk++) {
             if (KMS[m][vk].empty()) continue;
@@ -1208,7 +1017,8 @@ static void fmtTime(double s, char* o) {
 // Builds hit regions and (if emit) the ASS text for the main overlay (A) and the resume popup (A2).
 static void uiBuild(int W, int H, bool emit) {
     g_nh = 0; g_emit = emit; A.clear(); A2.clear(); g_cur = &A;
-    const double u = std::clamp(H / 800.0, 0.85, 1.5);          // compact: grows slowly with the window
+    const double u = std::clamp(H / 800.0, 0.85, 1.5) * std::clamp(o_ui, 60, 250) / 100.0;     // overall interface size (Settings)
+    const double tsx = std::clamp(o_ts, 60, 250) / 100.0;                                      // interface text size (Settings)          // compact: grows slowly with the window
 #define U(v) ((int)((v) * u + 0.5))
 #define UF(v) ((v) * u)
     auto addHit = [&](int kind, int id, int x, int y, int w, int hh, int tx = 0, int tw = 0) { if (g_nh < 96) g_hits[g_nh++] = {kind, id, x, y, w, hh, tx, tw}; };
@@ -1219,7 +1029,7 @@ static void uiBuild(int W, int H, bool emit) {
         shape(x, y, rrPath(w, hh, r), "FFFFFF", "FF", "\\bord1\\3c&HFFFFFF&\\3a&HE2&");                // hairline edge
     };
     auto label = [&](int x, int y, int an, double f, const char* col, const char* t, bool bold) {
-        ap("{\\an%d\\pos(%d,%d)\\fnSegoe UI\\fs%.1f\\b%d\\bord0\\shad0\\1c&H%s&}%s\n", an, x, y, f, bold ? 1 : 0, col, t); };
+        ap("{\\an%d\\pos(%d,%d)\\fnSegoe UI\\fs%.1f\\b%d\\bord0\\shad0\\1c&H%s&}%s\n", an, x, y, f * tsx, bold ? 1 : 0, col, t); };
     auto active = [&](int x, int y, int w, int hh, bool on) { if (on && g_emit) shape(x, y, rrPath(w, hh, UF(9)), "FFFFFF", "D0"); };
 
     const bool vis = controlsVisible();
@@ -1231,12 +1041,12 @@ static void uiBuild(int W, int H, bool emit) {
         if (nm.size() > 52) nm = nm.substr(0, 49) + "...";
         char cnt[32]; snprintf(cnt, 32, "%d / %d", si + 1, (int)files.size());
         double f = UF(11.5);
-        int w = txtw(nm, (int)f) + txtw(cnt, (int)f) + U(40), hh = U(26), x = U(14), y = U(14);
+        int w = txtw(nm, (int)(f * tsx)) + txtw(cnt, (int)(f * tsx)) + U(40), hh = (int)(U(26) * std::max(1.0, tsx)), x = U(14), y = U(14);
         pill(x, y, w, hh, "1C1C1E", "38");
         label(x + U(12), y + hh / 2, 4, f, "FFFFFF", nm.c_str(), false);
         label(x + w - U(12), y + hh / 2, 6, f, "B0B0B0", cnt, false);
     }
-    if (vis && g_isVid) {                                                // ---------- video control bar ----------
+    if (vis) {                                                           // ---------- video control bar ----------
         int bw = std::min(W - U(24), U(560)), bh = U(74), bx = (W - bw) / 2, by = H - U(18) - bh;
         barTop = by;
         glass(bx, by, bw, bh, UF(22));
@@ -1289,36 +1099,6 @@ static void uiBuild(int W, int H, bool emit) {
         pill(rx, cy - sh / 2, sw, sh, "FFFFFF", g_panel == P_SPEED ? "A0" : "E4");
         addHit(H_BTN, B_SPEED, rx, cy - box / 2, sw, box);
         label(rx + sw / 2, cy, 5, UF(11), "FFFFFF", sp, true);
-    } else if (vis) {                                                    // ---------- photo bar ----------
-        static const int ids[8] = {B_PREV, B_NEXT, B_ZOUT, B_ZPILL, B_ZIN, B_ROT, B_BRI, B_MORE};
-        int wd[8] = {U(30), U(30), U(30), U(54), U(30), U(30), U(30), U(30)}, gap = U(4), tot = U(24);
-        for (int i = 0; i < 8; i++) tot += wd[i] + (i ? gap : 0);
-        int bh = U(44), bx = (W - tot) / 2, by = H - U(18) - bh, cy = by + bh / 2, x = bx + U(12);
-        barTop = by;
-        glass(bx, by, tot, bh, UF(20));
-        addHit(H_PANEL, 0, bx, by, tot, bh);
-        for (int i = 0; i < 8; i++) {
-            int id = ids[i], w = wd[i], hh = U(30), cx = x + w / 2;
-            if (id == B_BRI) active(x, cy - hh / 2, w, hh, g_panel == P_BRI);
-            addHit(H_BTN, id, x, cy - hh / 2, w, hh);
-            switch (id) {
-            case B_PREV: drawIcon(I_CHL, cx, cy, UF(15), "FFFFFF"); break;
-            case B_NEXT: drawIcon(I_CHR, cx, cy, UF(15), "FFFFFF"); break;
-            case B_ZOUT: drawIcon(I_MINUS, cx, cy, UF(15), "FFFFFF"); break;
-            case B_ZIN: drawIcon(I_PLUS, cx, cy, UF(15), "FFFFFF"); break;
-            case B_ROT: drawIcon(I_ROT, cx, cy, UF(17), "FFFFFF"); break;
-            case B_BRI: drawIcon(I_SUN, cx, cy, UF(17), "FFFFFF"); break;
-            case B_MORE: drawIcon(I_DOTS, cx, cy, UF(16), "FFFFFF"); break;
-            case B_ZPILL: {
-                char t[24];
-                if (s_zoom <= 0.001) snprintf(t, 24, "Fit"); else snprintf(t, 24, "%d%%", (int)(100 * pow(2.0, s_zoom)));
-                pill(x, cy - U(11), w, U(22), "FFFFFF", "E4");
-                label(cx, cy, 5, UF(11), "FFFFFF", t, true);
-                break;
-            }
-            }
-            x += w + gap;
-        }
     }
     if (g_panel && vis) {                                                // ---------- slider panel ----------
         Row rows[8];
@@ -1517,38 +1297,22 @@ static void onWheel(UINT t, WPARAM wp, LPARAM lp) {
     double zf = pow(2.0, s_zoom);
     char b[96];
 
-    if (t == WM_MOUSEHWHEEL) {                   // two-finger horizontal swipe
+    if (t == WM_MOUSEHWHEEL) {                   // two-finger horizontal swipe = seek (pan when zoomed in)
         if (s_zoom > 0.01) { s_px = std::clamp(s_px - d * 100.0 / (W * zf), -3.0, 3.0); viewChanged(); return; }
-        double dh = d;
-        if (g_isVid) dh = -dh;                   // video seek: swipe direction matches the timeline
+        double dh = -d;                          // swipe direction matches the timeline
         if (o_inv) dh = -dh;
-        if (!g_isVid) {
-            if (now - lastH > 250) hAcc = 0;
-            lastH = now;
-            if (now < navCool) { navCool = now + 250; return; }
-            hAcc += dh * 120;
-            if (fabs(hAcc) > std::max(60, o_swipe)) { go(hAcc > 0 ? 1 : -1); hAcc = 0; navCool = now + 450; }
-        } else {
-            sAcc += dh * 5;
-            if (fabs(sAcc) >= 1) { snprintf(b, 96, "%.2f", sAcc); cmd("seek", b, "relative+keyframes"); sAcc = 0; }
-        }
+        sAcc += dh * 5;
+        if (fabs(sAcc) >= 1) { snprintf(b, 96, "%.2f", sAcc); cmd("seek", b, "relative+keyframes"); sAcc = 0; }
         return;
     }
-    if (ctrl) {                                  // pinch (or Ctrl+wheel)
+    if (ctrl) {                                  // pinch (or Ctrl+wheel) = zoom the picture
         double nz = zoomAt(s_zoom + 0.2 * d, pt.x, pt.y, W, H);
         osdLater("Zoom %d%%", (int)(100 * pow(2.0, nz)));
         return;
     }
-    if (!g_isVid) {                              // photo
-        if (!tp) {
-            double nz = zoomAt(s_zoom + 0.15 * d, pt.x, pt.y, W, H);
-            osdLater("Zoom %d%%", (int)(100 * pow(2.0, nz)));
-        } else if (s_zoom > 0.01) { s_py = std::clamp(s_py + d * 100.0 / (H * zf), -3.0, 3.0); viewChanged(); }
-        return;
-    }
     if (shift && !tp) { snprintf(b, 96, "%d", (int)(d * 5)); cmd("seek", b); return; }
-    // video: right half = volume, left half = brightness. Every wheel notch = 5 points; touchpads add up
-    // fractionally (no rounding), so slow swipes move smoothly instead of getting stuck. Swipe up = increase.
+    // right half = volume, left half = brightness. Every wheel notch = 5 points; touchpads add up fractionally
+    // (no rounding), so slow swipes move smoothly instead of getting stuck. Swipe up = increase.
     double dv = d;
     if (tp) { dv = -d; if (o_invv) dv = -dv; }
     if (pt.x > W / 2) { setVol(s_vol + dv * 5); osdLater("Volume %d%%", (int)floor(s_vol + 0.5)); }
@@ -1750,11 +1514,7 @@ static LRESULT CALLBACK MW(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             }
             if (e->event_id == MPV_EVENT_END_FILE && e->data) {
                 mpv_event_end_file* ef = (mpv_event_end_file*)e->data;
-                if (ef->reason == MPV_END_FILE_REASON_ERROR) {
-                    std::wstring ce = (idx >= 0 && idx < (int)files.size()) ? std::wstring(PathFindExtensionW(files[idx].c_str())) : std::wstring();
-                    if (g_wicTried != idx && isImg(ce)) startWic(idx, true);   // mpv could not decode it: try Windows codecs
-                    else showCantOpen();
-                }
+                if (ef->reason == MPV_END_FILE_REASON_ERROR) showCantOpen();
             }
             if (e->event_id == MPV_EVENT_FILE_LOADED || e->event_id == MPV_EVENT_VIDEO_RECONFIG) {
                 hookIfNeeded();
@@ -1766,7 +1526,6 @@ static LRESULT CALLBACK MW(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 }
                 g_shown = idx;
                 g_loading = false;
-                planCache();                              // start decoding the neighbouring HEIC/RAW photos
                 if (o_preload && g_preEv && g_preIdx != idx) { g_preIdx = idx; SetEvent(g_preEv); }
                 if (!g_fixed && e->event_id == MPV_EVENT_VIDEO_RECONFIG) {
                     g_fixed = true;                       // stop mpv resizing the window for every new file
@@ -1774,34 +1533,6 @@ static LRESULT CALLBACK MW(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 }
             }
         }
-        return 0;
-    }
-    if (m == WM_USER + 4) {                       // quick low-resolution preview while a HEIC/RAW decodes
-        WicRes* r = (WicRes*)lp;
-        if (r->token == g_wicToken && r->idx == idx && idx < (int)files.size() && r->blob) {
-            int id = addBlob(r->blob);
-            char u[48]; snprintf(u, 48, "lvmem://%d.bmp", id);
-            cmd("loadfile", u, "replace");
-            setp("pause", "no");
-        }
-        delete r;
-        return 0;
-    }
-    if (m == WM_USER + 2) {                       // Windows-codec decode finished
-        WicRes* r = (WicRes*)lp;
-        if (r->token == g_wicToken && r->idx == idx && idx < (int)files.size()) {
-            if (r->blob) {
-                int id = addBlob(r->blob);
-                char u[48]; snprintf(u, 48, "lvmem://%d.bmp", id);
-                cmd("loadfile", u, "replace");
-                setp("pause", "no");
-            } else if (!r->fb) {                        // no Windows codec: still let mpv try (works for simple HEIC)
-                std::string u = U8(files[r->idx]);
-                cmd("loadfile", u.c_str(), "replace");
-                setp("pause", "no");
-            } else showCantOpen();
-        }
-        delete r;
         return 0;
     }
     if (m == WM_USER + 3) {                       // folder listing finished
@@ -1831,47 +1562,54 @@ static LRESULT CALLBACK MW(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 
-// ======================= settings window (photo OR video, never both) =======================
-struct Opt { const wchar_t* lbl; int type; void* p; int mask; };   // type 0 checkbox, 1 number, 2 text; mask 1 photo, 2 video
+// ======================= settings window =======================
+struct Opt { const wchar_t* lbl; int type; void* p; int page; const wchar_t* const* items; int n; };   // type 0 check, 1 number, 2 text, 3 combo
 static Opt OPTS[] = {
-    // ---- photo viewer ----
-    {L"High quality scaling (uncheck = fastest mode for very old GPUs)", 0, &o_hq, 1},
-    {L"Ultra quality: heaviest scaler, needs a decent GPU", 0, &o_ultra, 1},
-    {L"Colour-managed display (ICC profile, slower start)", 0, &o_icc, 1},
-    {L"Touchpad swipe distance for next / previous (smaller = more sensitive)", 1, &o_swipe, 1},
-    {L"Pre-decode the next / previous HEIC and RAW photo (faster, uses more memory)", 0, &o_predec, 1},
-    // ---- video player ----
-    {L"Hardware (GPU) decoding - picks the best method for this PC", 0, &o_hwdec, 2},
-    {L"Smooth motion (display-resample + interpolation, heavier)", 0, &o_smooth, 2},
-    {L"Light debanding", 0, &o_deband, 2},
-    {L"Keep stereo audio as stereo (downmix surround sound)", 0, &o_stereo, 2},
-    {L"Remember playback position of each video", 0, &o_resume, 2},
-    {L"Play the next video automatically", 0, &o_autonext, 2},
-    {L"Remember the last volume", 0, &o_remvol, 2},
-    {L"Default volume (0-130)", 1, &o_vol, 2},
-    {L"Preferred subtitle language (e.g. en)", 2, o_slang, 2},
-    {L"Preferred audio language (e.g. en)", 2, o_alang, 2},
-    {L"Reverse two-finger scroll direction (volume / brightness)", 0, &o_invv, 2},
-    // ---- both ----
-    {L"Reverse two-finger swipe direction (seek / next-previous)", 0, &o_inv, 3},
-    {L"Preload next / previous files in the background", 0, &o_preload, 3},
-    {L"Hide controls after (seconds)", 1, &o_uisec, 3},
-    {L"Start in fullscreen", 0, &o_startfs, 3},
-    {L"Keep window always on top", 0, &o_ontop, 3},
-    {L"Use gpu-next renderer (better HDR, slower; applies on next open)", 0, &o_next, 3}};
+    // ---- page 0: player ----
+    {L"Hardware (GPU) decoding - picks the best method for this PC", 0, &o_hwdec, 0, 0, 0},
+    {L"Smooth motion (display-resample + interpolation, heavier)", 0, &o_smooth, 0, 0, 0},
+    {L"Light debanding", 0, &o_deband, 0, 0, 0},
+    {L"High quality scaling (uncheck = fastest mode for very old GPUs)", 0, &o_hq, 0, 0, 0},
+    {L"Ultra quality: heaviest scaler, needs a decent GPU", 0, &o_ultra, 0, 0, 0},
+    {L"Colour-managed display (ICC profile, slower start)", 0, &o_icc, 0, 0, 0},
+    {L"Keep stereo audio as stereo (downmix surround sound)", 0, &o_stereo, 0, 0, 0},
+    {L"Remember playback position of each video", 0, &o_resume, 0, 0, 0},
+    {L"Play the next video automatically", 0, &o_autonext, 0, 0, 0},
+    {L"Remember the last volume", 0, &o_remvol, 0, 0, 0},
+    {L"Default volume (0-130)", 1, &o_vol, 0, 0, 0},
+    {L"Preferred subtitle language (e.g. en)", 2, o_slang, 0, 0, 0},
+    {L"Preferred audio language (e.g. en)", 2, o_alang, 0, 0, 0},
+    {L"Reverse two-finger scroll direction (volume / brightness)", 0, &o_invv, 0, 0, 0},
+    {L"Reverse two-finger swipe direction (seek)", 0, &o_inv, 0, 0, 0},
+    {L"Preload the next / previous video in the background", 0, &o_preload, 0, 0, 0},
+    {L"Use gpu-next renderer (better HDR, slower; applies on next open)", 0, &o_next, 0, 0, 0},
+    // ---- page 1: interface and subtitles ----
+    {L"Interface size (%, 60 - 250)", 1, &o_ui, 1, 0, 0},
+    {L"Interface text size (%, 60 - 250)", 1, &o_ts, 1, 0, 0},
+    {L"Hide controls after (seconds)", 1, &o_uisec, 1, 0, 0},
+    {L"Start in fullscreen", 0, &o_startfs, 1, 0, 0},
+    {L"Keep window always on top", 0, &o_ontop, 1, 0, 0},
+    {L"Subtitle size (%, 30 - 300)", 1, &o_subpct, 1, 0, 0},
+    {L"Subtitle font", 3, &o_subfont, 1, SUBFONTS, CNT(SUBFONTS)},
+    {L"Subtitle colour", 3, &o_subcol, 1, SUBCOLS, CNT(SUBCOLS)},
+    {L"Subtitle outline thickness (0 - 10)", 1, &o_subout, 1, 0, 0},
+    {L"Subtitle bold", 0, &o_subbold, 1, 0, 0},
+    {L"Subtitle shadow", 0, &o_subshadow, 1, 0, 0},
+    {L"Dark box behind subtitles", 0, &o_subbox, 1, 0, 0},
+    {L"Apply this style to styled (ASS/SSA) subtitles too", 0, &o_subforce, 1, 0, 0}};
 static const int NOPT = sizeof(OPTS) / sizeof(*OPTS);
 static HWND g_tab, g_lv, g_status;
-static std::vector<HWND> g_pg[2];
+static std::vector<HWND> g_pg[3];
 static HFONT g_font;
-static int g_dpi = 96, g_cap = -1, g_setMode = 1;          // g_setMode: 1 photo, 2 video
+static int g_dpi = 96, g_cap = -1;
 static int g_la[64], g_nla;                                // list row -> ACTS index
 static bool g_building;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 static BOOL CALLBACK setFontCb(HWND c, LPARAM) { SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE); return TRUE; }
-static std::string* setKM() { return KMS[g_setMode == 2 ? 1 : 0]; }
+static std::string* setKM() { return KMS[1]; }
 
 static void showPage(int p) {
-    for (int i = 0; i < 2; i++) for (HWND c : g_pg[i]) ShowWindow(c, i == p ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < 3; i++) for (HWND c : g_pg[i]) ShowWindow(c, i == p ? SW_SHOW : SW_HIDE);
 }
 static void refreshList() {
     std::string* km = setKM();
@@ -1901,27 +1639,33 @@ static LRESULT CALLBACK SetProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
         if (!g_font) g_font = CreateFontIndirectW(&ncm.lfMessageFont);
         g_building = true;
-        g_tab = CreateWindowExW(0, WC_TABCONTROLW, 0, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, S(10), S(10), S(575), S(570), hw, (HMENU)1, g_inst, 0);
-        static const wchar_t* tn1[2] = {L"Photo viewer", L"Photo shortcuts"};
-        static const wchar_t* tn2[2] = {L"Video player", L"Video shortcuts"};
-        for (int i = 0; i < 2; i++) { TCITEMW ti = {}; ti.mask = TCIF_TEXT; ti.pszText = (LPWSTR)(g_setMode == 2 ? tn2[i] : tn1[i]); TabCtrl_InsertItem(g_tab, i, &ti); }
-        int y = S(48);
+        g_tab = CreateWindowExW(0, WC_TABCONTROLW, 0, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, S(10), S(10), S(575), S(575), hw, (HMENU)1, g_inst, 0);
+        static const wchar_t* tn[3] = {L"Player", L"Interface and subtitles", L"Shortcuts"};
+        for (int i = 0; i < 3; i++) { TCITEMW ti = {}; ti.mask = TCIF_TEXT; ti.pszText = (LPWSTR)tn[i]; TabCtrl_InsertItem(g_tab, i, &ti); }
+        int y[2] = {S(48), S(48)};
         for (int i = 0; i < NOPT; i++) {
             Opt& o = OPTS[i];
-            if (!(o.mask & g_setMode)) continue;
+            int pg = o.page;
             HWND c;
             if (o.type == 0) {
-                c = CreateWindowExW(0, L"BUTTON", o.lbl, WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP, S(30), y, S(540), S(24), hw, (HMENU)(INT_PTR)(2000 + i), g_inst, 0);
+                c = CreateWindowExW(0, L"BUTTON", o.lbl, WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP, S(30), y[pg], S(540), S(24), hw, (HMENU)(INT_PTR)(2000 + i), g_inst, 0);
                 SendMessageW(c, BM_SETCHECK, *(int*)o.p ? BST_CHECKED : BST_UNCHECKED, 0);
-                g_pg[0].push_back(c);
+                g_pg[pg].push_back(c);
             } else {
-                HWND l = CreateWindowExW(0, L"STATIC", o.lbl, WS_CHILD, S(30), y + S(3), S(410), S(22), hw, 0, g_inst, 0);
-                wchar_t v[32];
-                if (o.type == 1) _snwprintf(v, 32, L"%d", *(int*)o.p); else { wcsncpy(v, (wchar_t*)o.p, 31); v[31] = 0; }
-                c = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", v, WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP | (o.type == 1 ? ES_NUMBER : 0), S(450), y, S(100), S(24), hw, (HMENU)(INT_PTR)(2000 + i), g_inst, 0);
-                g_pg[0].push_back(l); g_pg[0].push_back(c);
+                HWND l = CreateWindowExW(0, L"STATIC", o.lbl, WS_CHILD, S(30), y[pg] + S(3), S(380), S(22), hw, 0, g_inst, 0);
+                g_pg[pg].push_back(l);
+                if (o.type == 3) {
+                    c = CreateWindowExW(0, L"COMBOBOX", 0, WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, S(420), y[pg], S(145), S(220), hw, (HMENU)(INT_PTR)(2000 + i), g_inst, 0);
+                    for (int k = 0; k < o.n; k++) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)o.items[k]);
+                    SendMessageW(c, CB_SETCURSEL, *(int*)o.p, 0);
+                } else {
+                    wchar_t v[32];
+                    if (o.type == 1) _snwprintf(v, 32, L"%d", *(int*)o.p); else { wcsncpy(v, (wchar_t*)o.p, 31); v[31] = 0; }
+                    c = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", v, WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP | (o.type == 1 ? ES_NUMBER : 0), S(450), y[pg], S(100), S(24), hw, (HMENU)(INT_PTR)(2000 + i), g_inst, 0);
+                }
+                g_pg[pg].push_back(c);
             }
-            y += S(29);
+            y[pg] += S(28);
         }
         g_lv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, 0, WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, S(25), S(45), S(545), S(440), hw, (HMENU)3000, g_inst, 0);
         ListView_SetExtendedListViewStyle(g_lv, LVS_EX_FULLROWSELECT);
@@ -1930,18 +1674,18 @@ static LRESULT CALLBACK SetProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
         col.pszText = (LPWSTR)L"Key"; col.cx = S(220); ListView_InsertColumn(g_lv, 1, &col);
         g_nla = 0;
         for (int i = 0; i < NACT && g_nla < 64; i++) {
-            if (!(ACTS[i].mask & g_setMode)) continue;
+            if (!(ACTS[i].mask & 2)) continue;
             LVITEMW it = {}; it.mask = LVIF_TEXT; it.iItem = g_nla; it.pszText = (LPWSTR)ACTS[i].label;
             ListView_InsertItem(g_lv, &it);
             g_la[g_nla++] = i;
         }
         refreshList();
-        g_pg[1].push_back(g_lv);
+        g_pg[2].push_back(g_lv);
         static const wchar_t* bt[3] = {L"Change key...", L"Clear", L"Reset all"};
         for (int i = 0; i < 3; i++)
-            g_pg[1].push_back(CreateWindowExW(0, L"BUTTON", bt[i], WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, S(25) + i * S(130), S(495), S(120), S(28), hw, (HMENU)(INT_PTR)(3001 + i), g_inst, 0));
+            g_pg[2].push_back(CreateWindowExW(0, L"BUTTON", bt[i], WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, S(25) + i * S(130), S(495), S(120), S(28), hw, (HMENU)(INT_PTR)(3001 + i), g_inst, 0));
         g_status = CreateWindowExW(0, L"STATIC", L"Select an action, then press \"Change key...\" (or double-click it).", WS_CHILD, S(25), S(535), S(545), S(22), hw, 0, g_inst, 0);
-        g_pg[1].push_back(g_status);
+        g_pg[2].push_back(g_status);
         CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, S(485), S(592), S(100), S(30), hw, (HMENU)IDCANCEL, g_inst, 0);
         EnumChildWindows(hw, setFontCb, 0);
         showPage(0);
@@ -1964,18 +1708,21 @@ static LRESULT CALLBACK SetProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == 3003) {
-            applyDefaultKeys(g_setMode == 2 ? 1 : 0); refreshList(); saveSettings();
+            applyDefaultKeys(1); refreshList(); saveSettings();
             SetWindowTextW(g_status, L"Shortcuts reset to defaults.");
             return 0;
         }
         if (id >= 2000 && id < 2000 + NOPT && !g_building) {
             Opt& o = OPTS[id - 2000];
             if (o.type == 0 && code == BN_CLICKED) *(int*)o.p = (SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            else if (o.type != 0 && code == EN_CHANGE) {
+            else if ((o.type == 1 || o.type == 2) && code == EN_CHANGE) {
                 wchar_t v[32]; GetWindowTextW((HWND)lp, v, 32);
                 if (o.type == 1) *(int*)o.p = _wtoi(v); else { wcsncpy((wchar_t*)o.p, v, 15); ((wchar_t*)o.p)[15] = 0; }
-            } else return 0;
+            } else if (o.type == 3 && code == CBN_SELCHANGE) *(int*)o.p = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+            else return 0;
             applyRuntime();
+            g_last1.clear(); g_last2.clear();           // redraw the player UI with the new size / text size
+            showUI();
             saveSettings();
         }
         return 0;
@@ -2012,12 +1759,7 @@ static LRESULT CALLBACK SetProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hw, m, wp, lp);
 }
 static void openSettings() {
-    int mode = g_isVid ? 2 : 1;
-    if (g_set) {
-        if (g_setMode == mode) { ShowWindow(g_set, SW_SHOW); SetForegroundWindow(g_set); return; }
-        DestroyWindow(g_set);                                   // other mode: rebuild with that mode's settings
-    }
-    g_setMode = mode;
+    if (g_set) { ShowWindow(g_set, SW_SHOW); SetForegroundWindow(g_set); return; }
     static bool reg;
     if (!reg) {
         WNDCLASSW wc = {};
@@ -2031,8 +1773,7 @@ static void openSettings() {
     RECT rc = {0, 0, S(600), S(635)};
     AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
     int w = rc.right - rc.left, hgt = rc.bottom - rc.top;
-    g_set = CreateWindowExW(WS_EX_APPWINDOW, L"LiteViewSettings", mode == 2 ? L"LiteView - Video settings" : L"LiteView - Photo settings",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+    g_set = CreateWindowExW(WS_EX_APPWINDOW, L"LiteViewSettings", L"LiteView settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                             (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2, w, hgt, 0, 0, g_inst, 0);
     SetForegroundWindow(g_set);
 }
@@ -2042,13 +1783,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     SetProcessDPIAware();
     g_inst = hi;
     InitializeCriticalSection(&g_fl);
-    InitializeCriticalSection(&g_bl);
-    InitializeCriticalSection(&g_cc);
     CoInitializeEx(0, COINIT_APARTMENTTHREADED);
     int argc;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc < 2) {
-        MessageBoxW(0, L"Open a photo or video with LiteView (set it as the default app, or drag a file onto LiteView.exe).", L"LiteView", MB_OK);
+        MessageBoxW(0, L"Open a video with LiteView (set it as the default app, or drag a file onto LiteView.exe).", L"LiteView", MB_OK);
         return 0;
     }
     wchar_t exe[MAX_PATH];
@@ -2060,7 +1799,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
 #define L(n) p_##n = (n##_t)GetProcAddress(dll, #n)
     L(mpv_create); L(mpv_initialize); L(mpv_set_option_string); L(mpv_get_property_string); L(mpv_get_property);
     L(mpv_command_async); L(mpv_set_property_async); L(mpv_observe_property); L(mpv_wait_event);
-    L(mpv_set_wakeup_callback); L(mpv_terminate_destroy); L(mpv_free); L(mpv_stream_cb_add_ro);
+    L(mpv_set_wakeup_callback); L(mpv_terminate_destroy); L(mpv_free);
 
     loadSettings();
     s_vol = std::clamp(o_vol, 0, 130);
@@ -2111,11 +1850,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         {"sub-auto", "fuzzy"}, {"sub-font-size", "40"}, {"sub-border-size", "2"}, {"sub-scale", sub}, {"sub-pos", subpos},
         {"demuxer-max-bytes", "48MiB"}, {"demuxer-max-back-bytes", "8MiB"}, {"taskbar-progress", "no"}};
     for (auto& kv : o) p_mpv_set_option_string(h, kv[0], kv[1]);
+    subStyleApply(true);                                     // subtitle font / colour / outline from Settings
     if (o_slang[0]) p_mpv_set_option_string(h, "slang", U8(o_slang).c_str());
     if (o_alang[0]) p_mpv_set_option_string(h, "alang", U8(o_alang).c_str());
     p_mpv_set_wakeup_callback(h, wake, 0);
     p_mpv_initialize(h);
-    if (p_mpv_stream_cb_add_ro) p_mpv_stream_cb_add_ro(h, "lvmem", 0, sc_open);
     p_mpv_observe_property(h, 0, "pause", MPV_FORMAT_FLAG);
     p_mpv_observe_property(h, 0, "eof-reached", MPV_FORMAT_FLAG);
     p_mpv_observe_property(h, 0, "fullscreen", MPV_FORMAT_FLAG);
@@ -2126,10 +1865,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     if (o_preload) {
         g_preEv = CreateEventW(0, FALSE, FALSE, 0);
         CreateThread(0, 0, preloadThread, 0, 0, 0);
-    }
-    if (o_predec) {
-        g_ccEv = CreateEventW(0, FALSE, FALSE, 0);
-        CreateThread(0, 0, ccWorker, 0, 0, 0);
     }
     openIdx(idx);
     SetTimer(g_mw, 1, 200, 0);
